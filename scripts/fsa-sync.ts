@@ -9,8 +9,11 @@ const SUPABASE_URL = process.env.SUPABASE_URL!;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY!;
 const FSA_API_BASE = 'https://api.ratings.food.gov.uk/Establishments/basic';
 const FSA_HEADERS = { 'x-api-version': '2' };
+const PAGE_SIZE = 10000;
 const BATCH_SIZE = 500;
+const MAX_ERROR_RATE = 0.05; // if more than 5% of upserts fail, don't advance the page
 const STATE_FILE = path.join(__dirname, '../state.json');
+const TABLE_NAME = 'establishments'; // used only for the health check / keep-alive
 
 // ============================================================
 // TYPES
@@ -66,6 +69,11 @@ interface FsaApiResponse {
   };
 }
 
+interface FetchResult {
+  establishments: FsaEstablishment[];
+  pageCount: number;
+}
+
 interface UpsertParams {
   p_fhrsid: number;
   p_business_name: string | null;
@@ -97,18 +105,15 @@ interface UpsertParams {
   p_latitude: number | null;
 }
 
-interface EstablishmentRow extends UpsertParams {
-  longitude: number | null;
-  latitude: number | null;
-}
-
 // ============================================================
 // STATE MANAGEMENT
 // ============================================================
 function readState(): State {
   try {
     const raw = fs.readFileSync(STATE_FILE, 'utf-8');
-    return JSON.parse(raw) as State;
+    const state = JSON.parse(raw) as State;
+    if (!Number.isInteger(state.page) || state.page < 1) return { page: 1 };
+    return state;
   } catch {
     console.log('No state.json found, starting from page 1');
     return { page: 1 };
@@ -121,16 +126,31 @@ function writeState(state: State): void {
 }
 
 // ============================================================
-// FETCH FROM FSA API
+// HEALTH CHECK (also keeps the free-tier project active)
 // ============================================================
-async function fetchEstablishments(page: number): Promise<FsaEstablishment[] | null> {
-  const url = `${FSA_API_BASE}/${page}/10000`;
+async function checkDatabase(supabase: SupabaseClient): Promise<void> {
+  const { count, error } = await supabase
+    .from(TABLE_NAME)
+    .select('*', { count: 'estimated', head: true });
+
+  if (error) {
+    throw new Error(`Database not reachable (paused?): ${error.message}`);
+  }
+  console.log(`✓ Database reachable — ~${count ?? '?'} rows in ${TABLE_NAME}\n`);
+}
+
+// ============================================================
+// FETCH FROM FSA API
+// Returns null when the page is past the end of the dataset.
+// ============================================================
+async function fetchEstablishments(page: number): Promise<FetchResult | null> {
+  const url = `${FSA_API_BASE}/${page}/${PAGE_SIZE}`;
   console.log(`Fetching page ${page} from: ${url}`);
 
   const response = await fetch(url, { headers: FSA_HEADERS });
 
   if (response.status === 404) {
-    console.log(`Page ${page} returned 404 — resetting to page 1`);
+    console.log(`Page ${page} returned 404 — past the end`);
     return null;
   }
 
@@ -138,20 +158,33 @@ async function fetchEstablishments(page: number): Promise<FsaEstablishment[] | n
     throw new Error(`FSA API error: ${response.status} ${response.statusText}`);
   }
 
-  const data = await response.json() as FsaApiResponse;
-  console.log(`✓ Fetched ${data.establishments.length} establishments (page ${page} of ${data.meta.pageCount})`);
+  const data = (await response.json()) as FsaApiResponse;
+  const establishments = data.establishments ?? [];
+  const pageCount = data.meta?.pageCount ?? 0;
+
+  // The API returns 200 with an empty list for out-of-range pages,
+  // so an empty page (or page > pageCount) means we've reached the end.
+  if (establishments.length === 0 || (pageCount > 0 && page > pageCount)) {
+    console.log(`Page ${page} is empty (pageCount = ${pageCount}) — past the end`);
+    return null;
+  }
+
+  console.log(`✓ Fetched ${establishments.length} establishments (page ${page} of ${pageCount})`);
   console.log(`  Data version: ${data.meta.dataVersion}`);
 
-  return data.establishments;
+  return { establishments, pageCount };
 }
 
 // ============================================================
-// MAP FSA RESPONSE TO DB ROW
+// MAP FSA RESPONSE TO RPC PARAMS
 // ============================================================
-function mapToRow(e: FsaEstablishment): EstablishmentRow {
-  const longitude = e.geocode?.longitude ? parseFloat(e.geocode.longitude) : null;
-  const latitude  = e.geocode?.latitude  ? parseFloat(e.geocode.latitude)  : null;
+function toNumber(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const n = parseFloat(value);
+  return isNaN(n) ? null : n;
+}
 
+function mapToParams(e: FsaEstablishment): UpsertParams {
   return {
     p_fhrsid:                      e.FHRSID,
     p_business_name:               e.BusinessName               ?? null,
@@ -179,58 +212,23 @@ function mapToRow(e: FsaEstablishment): EstablishmentRow {
     p_score_hygiene:               e.scores?.Hygiene            ?? null,
     p_score_structural:            e.scores?.Structural         ?? null,
     p_score_confidence_in_mgmt:    e.scores?.ConfidenceInManagement ?? null,
-    longitude:                     longitude !== null && !isNaN(longitude) ? longitude : null,
-    latitude:                      latitude  !== null && !isNaN(latitude)  ? latitude  : null,
-    p_longitude:                   longitude !== null && !isNaN(longitude) ? longitude : null,
-    p_latitude:                    latitude  !== null && !isNaN(latitude)  ? latitude  : null,
+    p_longitude:                   toNumber(e.geocode?.longitude),
+    p_latitude:                    toNumber(e.geocode?.latitude),
   };
 }
 
 // ============================================================
 // UPSERT TO SUPABASE IN BATCHES
+// Returns the number of failed upserts in the batch.
 // ============================================================
 async function upsertBatch(
   supabase: SupabaseClient,
-  rows: EstablishmentRow[],
+  rows: UpsertParams[],
   batchNumber: number,
   totalBatches: number
-): Promise<void> {
-  const promises = rows.map(row => {
-    const params: UpsertParams = {
-      p_fhrsid:                      row.p_fhrsid,
-      p_business_name:               row.p_business_name,
-      p_business_type:               row.p_business_type,
-      p_business_type_id:            row.p_business_type_id,
-      p_address_line1:               row.p_address_line1,
-      p_address_line2:               row.p_address_line2,
-      p_address_line3:               row.p_address_line3,
-      p_address_line4:               row.p_address_line4,
-      p_post_code:                   row.p_post_code,
-      p_phone:                       row.p_phone,
-      p_local_authority_code:        row.p_local_authority_code,
-      p_local_authority_name:        row.p_local_authority_name,
-      p_local_authority_business_id: row.p_local_authority_business_id,
-      p_local_authority_email:       row.p_local_authority_email,
-      p_local_authority_website:     row.p_local_authority_website,
-      p_scheme_type:                 row.p_scheme_type,
-      p_rating_value:                row.p_rating_value,
-      p_rating_key:                  row.p_rating_key,
-      p_rating_date:                 row.p_rating_date,
-      p_new_rating_pending:          row.p_new_rating_pending,
-      p_right_to_reply:              row.p_right_to_reply,
-      p_changes_by_server_id:        row.p_changes_by_server_id,
-      p_distance:                    row.p_distance,
-      p_score_hygiene:               row.p_score_hygiene,
-      p_score_structural:            row.p_score_structural,
-      p_score_confidence_in_mgmt:    row.p_score_confidence_in_mgmt,
-      p_longitude:                   row.p_longitude,
-      p_latitude:                    row.p_latitude,
-    };
-    return supabase.rpc('upsert_establishment', params);
-  });
-
-  const results = await Promise.all(promises);
-  const errors  = results.filter(r => r.error);
+): Promise<number> {
+  const results = await Promise.all(rows.map(row => supabase.rpc('upsert_establishment', row)));
+  const errors = results.filter(r => r.error);
 
   if (errors.length > 0) {
     console.error(`  ✗ ${errors.length} errors in batch ${batchNumber}:`);
@@ -238,6 +236,7 @@ async function upsertBatch(
   }
 
   console.log(`  ✓ Batch ${batchNumber}/${totalBatches} — ${rows.length - errors.length}/${rows.length} upserted`);
+  return errors.length;
 }
 
 // ============================================================
@@ -255,39 +254,47 @@ async function main() {
     auth: { persistSession: false },
   });
 
-  // 1. Read current page from state
+  // 1. Make sure the database is up before doing anything (and touch it every run)
+  await checkDatabase(supabase);
+
+  // 2. Read current page from state
   const state = readState();
-  console.log(`Current page: ${state.page}\n`);
+  let page = state.page;
+  console.log(`Current page: ${page}\n`);
 
-  // 2. Fetch from FSA API
-  const establishments = await fetchEstablishments(state.page);
-
-  // 3. Handle 404 — reset to page 1 and exit
-  if (establishments === null) {
-    writeState({ page: 1 });
-    console.log('Reset to page 1. Exiting — data will sync from page 1 on next run.');
-    return;
+  // 3. Fetch; if we've run off the end, wrap round to page 1 in the same run
+  let result = await fetchEstablishments(page);
+  if (result === null && page !== 1) {
+    console.log('Wrapping round to page 1 for this run\n');
+    page = 1;
+    result = await fetchEstablishments(page);
+  }
+  if (result === null) {
+    throw new Error('Page 1 returned no establishments — not touching state');
   }
 
-  // 4. Map to DB rows
-  const rows = establishments.map(mapToRow);
-  console.log(`\nMapped ${rows.length} establishments to DB rows`);
+  // 4. Map to RPC params
+  const rows = result.establishments.map(mapToParams);
+  console.log(`\nMapped ${rows.length} establishments`);
   console.log(`  With coordinates:    ${rows.filter(r => r.p_latitude !== null).length}`);
   console.log(`  Without coordinates: ${rows.filter(r => r.p_latitude === null).length}\n`);
 
   // 5. Upsert in batches
-  const batches: EstablishmentRow[][] = [];
+  console.log(`Upserting ${rows.length} rows in batches of ${BATCH_SIZE}...`);
+  const totalBatches = Math.ceil(rows.length / BATCH_SIZE);
+  let failed = 0;
   for (let i = 0; i < rows.length; i += BATCH_SIZE) {
-    batches.push(rows.slice(i, i + BATCH_SIZE));
+    failed += await upsertBatch(supabase, rows.slice(i, i + BATCH_SIZE), i / BATCH_SIZE + 1, totalBatches);
   }
 
-  console.log(`Upserting ${rows.length} rows in ${batches.length} batches of ${BATCH_SIZE}...`);
-  for (let i = 0; i < batches.length; i++) {
-    await upsertBatch(supabase, batches[i], i + 1, batches.length);
+  // 6. Only advance if the page actually landed; otherwise retry it tomorrow
+  if (failed / rows.length > MAX_ERROR_RATE) {
+    writeState({ page });
+    throw new Error(`${failed}/${rows.length} upserts failed — page ${page} will be retried next run`);
   }
 
-  // 6. Increment page and save state for next run
-  writeState({ page: state.page + 1 });
+  const nextPage = page >= result.pageCount ? 1 : page + 1;
+  writeState({ page: nextPage });
 
   console.log(`\n✓ Sync complete: ${new Date().toISOString()}`);
 }
