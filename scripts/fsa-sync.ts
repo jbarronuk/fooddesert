@@ -165,12 +165,11 @@ async function fetchEstablishments(page: number): Promise<FetchResult | null> {
   // The API returns 200 with an empty list for out-of-range pages,
   // so an empty page (or page > pageCount) means we've reached the end.
   if (establishments.length === 0 || (pageCount > 0 && page > pageCount)) {
-    console.log(`Page ${page} is empty (pageCount = ${pageCount}) — past the end`);
+    console.log(`Page ${page} is empty — past the end`);
     return null;
   }
 
-  console.log(`✓ Fetched ${establishments.length} establishments (page ${page} of ${pageCount})`);
-  console.log(`  Data version: ${data.meta.dataVersion}`);
+  console.log(`✓ Fetched ${establishments.length} establishments (page ${page}${pageCount > 0 ? ` of ${pageCount}` : ''})`);
 
   return { establishments, pageCount };
 }
@@ -293,7 +292,9 @@ async function main() {
     throw new Error(`${failed}/${rows.length} upserts failed — page ${page} will be retried next run`);
   }
 
-  const nextPage = page >= result.pageCount ? 1 : page + 1;
+  // The basic endpoint doesn't return pageCount, so normally we just move on
+  // and let the empty-page check wrap us back to page 1 at the end.
+  const nextPage = result.pageCount > 0 && page >= result.pageCount ? 1 : page + 1;
   writeState({ page: nextPage });
 
   console.log(`\n✓ Sync complete: ${new Date().toISOString()}`);
